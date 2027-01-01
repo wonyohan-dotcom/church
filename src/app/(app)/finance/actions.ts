@@ -9,6 +9,7 @@ import { deleteImage, saveImage } from "@/lib/upload";
 import { parseDate, parseIntOr, str, won } from "@/lib/format";
 import { ownAccountId, ownMemberId } from "@/lib/tenant";
 import { linkAlert, unlinkAlert } from "@/lib/bank";
+import { getCurrentBalance } from "@/lib/finance";
 import { autoLinkGivers, findLinkable, setGivers } from "@/lib/offering-givers";
 import { backWith, safeBack } from "@/lib/back";
 
@@ -543,4 +544,73 @@ export async function saveBudget(year: number, formData: FormData) {
 
   revalidatePath("/finance/report");
   redirect(`/finance/report?year=${year}&ok=budget`);
+}
+
+/* ── 잔액 조정 (장부를 실제 통장 잔액에 맞추기) ──────────────────────────── */
+
+/**
+ * 지금 통장에 있는 돈을 받아, 장부 잔액과의 차이를 '잔액 조정' 한 건으로 적는다.
+ * 헌금·지출 결산에는 들어가지 않고 잔액에만 더해진다.
+ */
+export async function reconcileBalance(formData: FormData) {
+  const user = await requireFinance();
+
+  const raw = str(formData.get("bankBalance"));
+  const bankBalance = raw && /\d/.test(raw) ? parseIntOr(raw, NaN) : NaN;
+  if (!Number.isSafeInteger(bankBalance)) redirect("/finance?error=balance#reconcile");
+
+  const today = new Date();
+  const date = parseDate(formData.get("date")) ?? new Date(today.getFullYear(), today.getMonth(), today.getDate());
+
+  const { balance } = await getCurrentBalance(user.churchId);
+  const diff = bankBalance - balance;
+  if (diff === 0) redirect("/finance?ok=same#reconcile");
+
+  const adjustment = await prisma.balanceAdjustment.create({
+    data: {
+      churchId: user.churchId,
+      date,
+      amount: diff,
+      note: str(formData.get("note")) ?? `통장 잔액 ${won(bankBalance)}에 맞춤`,
+      createdById: user.id,
+    },
+  });
+
+  await logAudit({
+    churchId: user.churchId,
+    action: "CREATE",
+    entity: "BalanceAdjustment",
+    entityId: adjustment.id,
+    summary: `잔액 조정: 장부 ${won(balance)} → 통장 ${won(bankBalance)} (${diff > 0 ? "+" : "−"}${won(Math.abs(diff))})`,
+    userId: user.id,
+  });
+
+  revalidatePath("/finance");
+  revalidatePath("/dashboard");
+  revalidatePath("/my");
+  redirect("/finance?ok=adjusted#reconcile");
+}
+
+export async function deleteAdjustment(formData: FormData) {
+  const user = await requireFinance();
+  const id = str(formData.get("id"));
+  const adjustment = id
+    ? await prisma.balanceAdjustment.findFirst({ where: { id, churchId: user.churchId } })
+    : null;
+  if (!adjustment) redirect("/finance#reconcile");
+
+  await prisma.balanceAdjustment.delete({ where: { id: adjustment.id } });
+  await logAudit({
+    churchId: user.churchId,
+    action: "DELETE",
+    entity: "BalanceAdjustment",
+    entityId: adjustment.id,
+    summary: `잔액 조정 삭제: ${adjustment.amount > 0 ? "+" : "−"}${won(Math.abs(adjustment.amount))}`,
+    userId: user.id,
+  });
+
+  revalidatePath("/finance");
+  revalidatePath("/dashboard");
+  revalidatePath("/my");
+  redirect("/finance?ok=adjust-deleted#reconcile");
 }

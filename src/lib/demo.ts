@@ -75,6 +75,7 @@ export async function resetDemo(now = new Date()) {
         const churchId = church.id;
         // 헌금·지출이 계정과목을 붙잡고 있으므로 먼저 지운다.
         await tx.bankAlert.deleteMany({ where: { churchId } });
+        await tx.balanceAdjustment.deleteMany({ where: { churchId } });
         await tx.offering.deleteMany({ where: { churchId } });
         await tx.expense.deleteMany({ where: { churchId } });
         await tx.budget.deleteMany({ where: { churchId } });

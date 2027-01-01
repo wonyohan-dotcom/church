@@ -78,24 +78,39 @@ export async function getYearSummary(
   };
 }
 
-/** 교회 설립 이후 지금까지 남아 있는 잔액 */
+/**
+ * 교회 설립 이후 지금까지 남아 있는 잔액.
+ * 헌금 − 지출에 잔액 조정(시작 잔액, 이자·수수료 등)을 더한다.
+ */
 export async function getCurrentBalance(churchId: string) {
-  const [income, expense] = await Promise.all([
+  const [income, expense, adjust] = await Promise.all([
     prisma.offering.aggregate({ where: { churchId }, _sum: { amount: true } }),
     prisma.expense.aggregate({ where: { churchId }, _sum: { amount: true } }),
+    prisma.balanceAdjustment.aggregate({ where: { churchId }, _sum: { amount: true } }),
   ]);
   const totalIncome = income._sum.amount ?? 0;
   const totalExpense = expense._sum.amount ?? 0;
-  return { totalIncome, totalExpense, balance: totalIncome - totalExpense };
+  const totalAdjustment = adjust._sum.amount ?? 0;
+  return { totalIncome, totalExpense, totalAdjustment, balance: totalIncome - totalExpense + totalAdjustment };
 }
 
 /** 그 날짜 직전까지 쌓인 잔액 (이전 해에서 넘어온 돈 = 이월금) */
 export async function getBalanceBefore(churchId: string, date: Date) {
-  const [income, expense] = await Promise.all([
+  const [income, expense, adjust] = await Promise.all([
     prisma.offering.aggregate({ where: { churchId, date: { lt: date } }, _sum: { amount: true } }),
     prisma.expense.aggregate({ where: { churchId, date: { lt: date } }, _sum: { amount: true } }),
+    prisma.balanceAdjustment.aggregate({ where: { churchId, date: { lt: date } }, _sum: { amount: true } }),
   ]);
-  return (income._sum.amount ?? 0) - (expense._sum.amount ?? 0);
+  return (income._sum.amount ?? 0) - (expense._sum.amount ?? 0) + (adjust._sum.amount ?? 0);
+}
+
+/** 해당 연도에 적은 잔액 조정의 합계 */
+export async function getYearAdjustment(churchId: string, year: number) {
+  const r = await prisma.balanceAdjustment.aggregate({
+    where: { churchId, date: yearRange(year) },
+    _sum: { amount: true },
+  });
+  return r._sum.amount ?? 0;
 }
 
 /** 특정 교인의 해당 연도 헌금을 계정과목별로 묶는다. 기부금영수증 명세에 쓰인다. */
