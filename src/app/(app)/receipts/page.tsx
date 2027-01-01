@@ -18,7 +18,8 @@ import {
 import { SubmitButton } from "@/components/form";
 import { IconReceipt } from "@/components/icons";
 import { YearSelect } from "@/components/year-select";
-import { issueReceipt, issueReceiptForMember } from "@/actions/receipts";
+import { issueReceipt, issueReceiptForMember, issueReceiptsForYear, remindReceiptRequests } from "@/actions/receipts";
+import { getReceiptTargets } from "@/lib/receipt-targets";
 
 export const metadata = { title: "기부금영수증" };
 
@@ -40,7 +41,7 @@ const STATUS_TONE: Record<ReceiptStatus, "income" | "warn" | "expense" | "neutra
 export default async function ReceiptsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ year?: string; status?: string; ok?: string; error?: string }>;
+  searchParams: Promise<{ year?: string; status?: string; ok?: string; error?: string; n?: string; skip?: string }>;
 }) {
   const staff = await requireFinance();
   const sp = await searchParams;
@@ -50,7 +51,7 @@ export default async function ReceiptsPage({
   const status = sp.status ?? "ALL";
   const years = Array.from({ length: 6 }, (_, i) => now.getFullYear() - i);
 
-  const [receipts, church, counts, members] = await Promise.all([
+  const [receipts, church, counts, members, targets] = await Promise.all([
     prisma.donationReceipt.findMany({
       where: { churchId: staff.churchId, year, ...(status !== "ALL" ? { status } : {}) },
       include: { member: true, issuedBy: true },
@@ -67,14 +68,32 @@ export default async function ReceiptsPage({
       select: { id: true, name: true, code: true },
       orderBy: { name: "asc" },
     }),
+    getReceiptTargets(staff.churchId, year),
   ]);
+
+  // 한꺼번에 처리할 대상
+  const waiting = targets.filter((t) => t.receipt?.status !== "ISSUED");
+  const readyCount = waiting.filter((t) => t.hasRegNo).length;
+  const noRegNo = waiting.filter((t) => !t.hasRegNo);
+  const remindable = waiting.filter(
+    (t) => t.hasAccount && !(t.receipt && t.receipt.status === "REQUESTED"),
+  ).length;
 
   const countOf = (s: string) => counts.find((c) => c.status === s)?._count ?? 0;
   const issuedTotal = receipts
     .filter((r) => r.status === "ISSUED")
     .reduce((s, r) => s + r.totalAmount, 0);
 
-  const message = sp.ok ? MESSAGES[sp.ok] : sp.error ? MESSAGES[sp.error] : undefined;
+  const bulkMessage =
+    sp.ok === "bulk"
+      ? {
+          tone: "income" as const,
+          text: `영수증 ${Number(sp.n) || 0}건을 발급했습니다.${Number(sp.skip) ? ` 주민등록번호가 없는 ${Number(sp.skip)}명은 건너뛰었습니다.` : ""}`,
+        }
+      : sp.ok === "reminded"
+        ? { tone: "income" as const, text: `${Number(sp.n) || 0}명에게 신청 안내 알림을 보냈습니다.` }
+        : undefined;
+  const message = bulkMessage ?? (sp.ok ? MESSAGES[sp.ok] : sp.error ? MESSAGES[sp.error] : undefined);
 
   return (
     <>
@@ -112,6 +131,79 @@ export default async function ReceiptsPage({
           sub={church.receiptAutoIssue ? "신청 즉시 발급" : "확인 후 수동 발급"}
         />
       </div>
+
+      {/* 한꺼번에 처리 — 1월 연말정산 때 가장 먼저 쓰는 곳 */}
+      {targets.length > 0 && (
+        <Card className="mb-5">
+          <CardTitle>{year}년 영수증 한꺼번에 처리</CardTitle>
+          <p className="-mt-1 mb-4 text-sm leading-relaxed text-ink-3">
+            {year}년에 영수증 대상 헌금을 드린 교인 {targets.length}명 중{" "}
+            <strong className="text-ink">{targets.length - waiting.length}명</strong>은 발급을 마쳤고,{" "}
+            <strong className="text-ink">{waiting.length}명</strong>이 남았습니다.
+          </p>
+
+          {waiting.length === 0 ? (
+            <Alert tone="income">모든 분의 영수증 발급을 마쳤습니다 ✓</Alert>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <form action={issueReceiptsForYear} className="rounded-xl bg-surface-2 p-4">
+                <input type="hidden" name="year" value={year} />
+                <p className="text-sm font-semibold text-ink">남은 분 모두 발급하기</p>
+                <p className="mt-1 text-xs leading-relaxed text-ink-3">
+                  주민등록번호가 있는 {readyCount}명은 바로 발급됩니다. 신청서나 예전 영수증에 적힌 번호를 씁니다.
+                  {noRegNo.length > 0 && ` 번호가 없는 ${noRegNo.length}명은 건너뜁니다.`}
+                </p>
+                {noRegNo.length > 0 && (
+                  <label className="mt-2 flex items-start gap-2 text-xs text-ink-2">
+                    <input type="checkbox" name="includeNoRegNo" value="1" className="mt-0.5" />
+                    번호가 없는 분도 주민등록번호 칸을 비워서 발급 (연말정산에서 받아 주지 않을 수 있습니다)
+                  </label>
+                )}
+                <div className="mt-3">
+                  <SubmitButton pendingLabel="발급 중…">모두 발급하기</SubmitButton>
+                </div>
+              </form>
+
+              <form action={remindReceiptRequests} className="rounded-xl bg-surface-2 p-4">
+                <input type="hidden" name="year" value={year} />
+                <p className="text-sm font-semibold text-ink">성도에게 신청 안내 보내기</p>
+                <p className="mt-1 text-xs leading-relaxed text-ink-3">
+                  앱 계정이 있고 아직 신청하지 않은 {remindable}명에게 &quot;앱에서 영수증을 받으세요&quot; 알림을 보냅니다.
+                  성도가 주민등록번호와 주소를 적으면 바로 받습니다.
+                </p>
+                <div className="mt-3">
+                  <SubmitButton className="btn btn-ghost" pendingLabel="보내는 중…">
+                    알림 보내기
+                  </SubmitButton>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {noRegNo.length > 0 && (
+            <details className="mt-4">
+              <summary className="cursor-pointer text-sm font-semibold text-ink-2">
+                주민등록번호가 없는 분 {noRegNo.length}명 보기
+              </summary>
+              <ul className="mt-2 divide-y divide-line text-sm">
+                {noRegNo.map((t) => (
+                  <li key={t.memberId} className="flex items-center gap-3 py-2">
+                    <span className="min-w-0 flex-1">
+                      <span className="font-semibold text-ink">{t.name}</span>
+                      <span className="tnum ml-2 text-xs text-ink-3">{t.code}</span>
+                    </span>
+                    <span className="tnum text-ink-2">{won(t.deductible)}</span>
+                    <Badge tone={t.hasAccount ? "neutral" : "warn"}>{t.hasAccount ? "앱 사용" : "앱 없음"}</Badge>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-ink-3">
+                앱을 쓰시는 분은 알림을 받고 직접 신청하면 됩니다. 앱이 없는 분은 아래 &apos;교회에서 직접 발급&apos;에서 번호를 받아 적어 주세요.
+              </p>
+            </details>
+          )}
+        </Card>
+      )}
 
       {/* 상태 필터 */}
       <form method="get" className="card mb-4 flex flex-wrap items-end gap-3 p-4">

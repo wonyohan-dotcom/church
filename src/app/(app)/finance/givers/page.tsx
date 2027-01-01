@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { requireFinance } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
 import { getGiverSummary } from "@/lib/giver-summary";
 import { won } from "@/lib/format";
-import { Card, EmptyState, PageHeader, StatCard, TableWrap } from "@/components/ui";
+import { Badge, Card, EmptyState, PageHeader, StatCard, TableWrap } from "@/components/ui";
 import { YearSelect } from "@/components/year-select";
 import { IconSearch, IconUsers } from "@/components/icons";
 
@@ -21,7 +22,15 @@ export default async function GiversPage({
   const years = Array.from({ length: 6 }, (_, i) => now.getFullYear() - i);
   const q = (sp.q ?? "").trim();
 
-  const summary = await getGiverSummary(staff.churchId, year);
+  const [summary, receipts] = await Promise.all([
+    getGiverSummary(staff.churchId, year),
+    prisma.donationReceipt.findMany({
+      where: { churchId: staff.churchId, year, status: { in: ["ISSUED", "REQUESTED"] } },
+      select: { memberId: true, status: true },
+    }),
+  ]);
+  const receiptOf = new Map(receipts.map((r) => [r.memberId, r.status]));
+  const needReceipt = summary.rows.filter((r) => r.deductible > 0 && receiptOf.get(r.memberId) !== "ISSUED").length;
   const rows = q
     ? summary.rows.filter(
         (r) => r.name.includes(q) || r.code.includes(q) || (r.districtName?.includes(q) ?? false),
@@ -74,6 +83,19 @@ export default async function GiversPage({
         </Link>
       )}
 
+      {year < now.getFullYear() && needReceipt > 0 && (
+        <Link
+          href={`/receipts?year=${year}`}
+          className="mb-5 flex items-center justify-between gap-3 rounded-xl bg-primary-soft px-4 py-3 text-sm text-primary-soft-ink"
+        >
+          <span>
+            <span className="font-semibold">{year}년 기부금영수증을 받지 않은 분 {needReceipt}명</span>
+            <span className="mt-0.5 block text-xs opacity-80">눌러서 한꺼번에 발급하거나 신청 안내 알림을 보내세요.</span>
+          </span>
+          <span aria-hidden>→</span>
+        </Link>
+      )}
+
       <form method="get" className="card mb-5 flex items-center gap-2 p-2 pl-3">
         <IconSearch width={18} height={18} className="shrink-0 text-ink-3" />
         <input type="hidden" name="year" value={year} />
@@ -105,6 +127,7 @@ export default async function GiversPage({
                 <th className="text-right">건수</th>
                 <th className="text-right">합계</th>
                 <th className="hidden text-right sm:table-cell">영수증 대상</th>
+                <th className="text-center">영수증</th>
               </tr>
             </thead>
             <tbody>
@@ -123,6 +146,15 @@ export default async function GiversPage({
                   <td className="tnum whitespace-nowrap text-right font-semibold text-ink">{won(r.total)}</td>
                   <td className="tnum hidden whitespace-nowrap text-right text-ink-2 sm:table-cell">
                     {won(r.deductible)}
+                  </td>
+                  <td className="text-center">
+                    {receiptOf.get(r.memberId) === "ISSUED" ? (
+                      <Badge tone="income">발급</Badge>
+                    ) : receiptOf.get(r.memberId) === "REQUESTED" ? (
+                      <Badge tone="warn">신청</Badge>
+                    ) : (
+                      <span className="text-xs text-ink-3">-</span>
+                    )}
                   </td>
                 </tr>
               ))}

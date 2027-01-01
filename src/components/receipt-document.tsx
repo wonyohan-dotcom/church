@@ -73,7 +73,7 @@ export function ReceiptDocument({
 
           {/* ② 기부금 단체 */}
           <tr>
-            <th className={head} rowSpan={2}>
+            <th className={head} rowSpan={3}>
               ② 기부금
               <br />
               단체
@@ -93,14 +93,22 @@ export function ReceiptDocument({
               {church.address ?? "-"}
             </td>
           </tr>
+          <tr>
+            <th className={head}>
+              근거법령
+            </th>
+            <td className={cell} colSpan={3}>
+              「소득세법」 제34조제3항제1호 (종교단체 기부금)
+            </td>
+          </tr>
 
           {/* ③ 기부내용 */}
           <tr>
             <th className={head} rowSpan={receipt.items.length + 2}>
               ③ 기부내용
             </th>
-            <th className={head}>유형</th>
-            <th className={head}>코드</th>
+            <th className={head}>코드 · 구분</th>
+            <th className={head}>연월일</th>
             <th className={head}>내용</th>
             <th className={`${head} text-right`}>금액</th>
           </tr>
@@ -113,10 +121,16 @@ export function ReceiptDocument({
           ) : (
             receipt.items.map((item, i) => (
               <tr key={`${item.accountName}-${i}`}>
-                <td className={`${cell} whitespace-nowrap`}>종교단체 기부금</td>
-                <td className={`${cell} tnum text-center`}>{item.donationCode}</td>
+                <td className={`${cell} tnum whitespace-nowrap text-center`}>
+                  {item.donationCode} · 금전
+                </td>
+                <td className={`${cell} tnum whitespace-nowrap text-xs`}>
+                  {receipt.year}. 01. 01. ~
+                  <br />
+                  {receipt.year}. 12. 31.
+                </td>
                 <td className={cell}>
-                  {item.accountName}
+                  종교단체 기부금 · {item.accountName}
                   <span className="ml-1.5 text-xs text-ink-3">({item.count}회)</span>
                 </td>
                 <td className={`${cell} tnum text-right font-semibold`}>{won(item.amount)}</td>
@@ -135,9 +149,9 @@ export function ReceiptDocument({
       </table>
 
       <p className="mt-6 text-center text-sm leading-relaxed text-ink">
-        「소득세법」 제34조, 「조세특례제한법」 제76조·제88조의4에 따른 기부금을
+        「소득세법」 제34조, 「조세특례제한법」 제58조·제76조·제88조의4 및 「법인세법」 제24조에 따른
         <br />
-        위와 같이 기부하였음을 증명하여 주시기 바랍니다.
+        기부금을 위와 같이 기부하였음을 증명하여 주시기 바랍니다.
       </p>
 
       <p className="mt-6 text-center text-sm font-medium text-ink">
@@ -152,6 +166,7 @@ export function ReceiptDocument({
           </span>
           <span className="text-ink-3">(서명 또는 인)</span>
         </p>
+        <p className="pt-3 text-center text-ink">위와 같이 기부금을 기부받았음을 증명합니다.</p>
         <p className="flex items-center justify-end gap-3">
           <span className="text-ink-2">기부금 수령인</span>
           <span className="relative min-w-[7rem] border-b border-line-strong pb-0.5 text-center font-semibold text-ink">
