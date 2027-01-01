@@ -3,8 +3,9 @@ import { prisma } from "./prisma";
 import { logAudit } from "./church";
 import { notifyRoles } from "./push";
 import { won } from "./format";
+import { deleteImage } from "./upload";
 import { parseBankMessage, splitMessages } from "./bank-sms";
-import { accountTag, balanceGaps, gapKey, parseGapKey } from "./bank-balance";
+import { accountKey, accountTag, balanceGaps, gapKey, parseGapKey, supersededGaps, type BalanceGap } from "./bank-balance";
 import { autoLinkGivers } from "./offering-givers";
 import type { BankAlertModel } from "@/generated/prisma/models";
 import type { Prisma } from "@/generated/prisma/client";
@@ -199,14 +200,32 @@ export async function ingestBankText(
 
 type Tx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
-/** 같은 통장인지 가르는 열쇠: 은행 + 계좌번호 끝자리 */
-function accountKey(a: Pick<BankAlertModel, "bankName" | "rawText">) {
-  return `${a.bankName ?? ""}|${accountTag(a.rawText) ?? ""}`;
-}
-
 function shortWhen(d: Date) {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 잔액이 이어지지 않는 곳 하나를 '문자 없이 오간 돈' 알림으로 */
+function gapRow(churchId: string, g: BalanceGap<BankAlertModel>): Prisma.BankAlertCreateManyInput {
+  return {
+    churchId,
+    direction: g.gap > 0 ? "IN" : "OUT",
+    amount: Math.abs(g.gap),
+    balance: null,
+    counterparty: null,
+    bankName: g.next.bankName,
+    // 정확한 시각은 알 수 없다. 다음 문자 바로 앞으로 둔다.
+    occurredAt: new Date(g.next.occurredAt.getTime() - 1000),
+    rawText: [
+      `잔액으로 계산한 ${g.gap > 0 ? "입금" : "출금"}입니다 (${g.gap > 0 ? "입금" : "출금"} 문자가 오지 않았습니다).`,
+      `· ${shortWhen(g.prev.occurredAt)} 문자 뒤 잔액: ${won(g.prev.balance ?? 0)}`,
+      `· ${shortWhen(g.next.occurredAt)} ${g.next.direction === "IN" ? "입금" : "출금"} ${won(g.next.amount)} 전 잔액: ${won(g.expectedBefore)}`,
+      `· 차이: ${g.gap > 0 ? "+" : "−"}${won(Math.abs(g.gap))}`,
+      "두 문자 사이에 여러 건이 오갔다면 합친 금액입니다.",
+    ].join("\n"),
+    source: "BALANCE",
+    dedupKey: gapKey(g.prev.id, g.next.id),
+  };
 }
 
 /**
@@ -216,7 +235,7 @@ function shortWhen(d: Date) {
  */
 async function reconcileBalances(tx: Tx, churchId: string, saved: BankAlertModel[]) {
   const created: BankAlertModel[] = [];
-  const withBalance = saved.filter((a) => a.balance !== null && a.bankName);
+  const withBalance = saved.filter((a) => a.balance !== null && (a.bankName || accountTag(a.rawText)));
   const keys = new Set(withBalance.map(accountKey));
 
   for (const key of keys) {
@@ -227,16 +246,17 @@ async function reconcileBalances(tx: Tx, churchId: string, saved: BankAlertModel
     const to = new Date(Math.max(...times));
     const base = {
       churchId,
-      bankName: mine[0].bankName,
+      // 계좌번호가 찍혀 있으면 은행 이름이 달리 읽힌 문자도 함께 본다.
+      ...(accountTag(mine[0].rawText) ? {} : { bankName: mine[0].bankName }),
       balance: { not: null },
       source: { not: "BALANCE" },
     } as const;
 
-    // 새 문자 앞뒤로 몇 통씩만 본다. 같은 은행의 다른 통장 문자는 계좌번호로 걸러낸다.
+    // 새 문자 앞뒤로 몇 통씩만 본다. 다른 통장 문자는 계좌번호로 걸러낸다.
     const [before, within, after] = await Promise.all([
-      tx.bankAlert.findMany({ where: { ...base, occurredAt: { lt: from } }, orderBy: { occurredAt: "desc" }, take: 20 }),
+      tx.bankAlert.findMany({ where: { ...base, occurredAt: { lt: from } }, orderBy: { occurredAt: "desc" }, take: 60 }),
       tx.bankAlert.findMany({ where: { ...base, occurredAt: { gte: from, lte: to } } }),
-      tx.bankAlert.findMany({ where: { ...base, occurredAt: { gt: to } }, orderBy: { occurredAt: "asc" }, take: 20 }),
+      tx.bankAlert.findMany({ where: { ...base, occurredAt: { gt: to } }, orderBy: { occurredAt: "asc" }, take: 60 }),
     ]);
     const window = [...before, ...within, ...after].filter((a) => accountKey(a) === key);
     const windowIds = new Set(window.map((a) => a.id));
@@ -259,30 +279,80 @@ async function reconcileBalances(tx: Tx, churchId: string, saved: BankAlertModel
     const fresh = gaps.filter((g) => newIds.has(g.prev.id) || newIds.has(g.next.id));
     if (fresh.length === 0) continue;
     const rows = await tx.bankAlert.createManyAndReturn({
-      data: fresh.map((g) => ({
-        churchId,
-        direction: g.gap > 0 ? "IN" : "OUT",
-        amount: Math.abs(g.gap),
-        balance: null,
-        counterparty: null,
-        bankName: g.next.bankName,
-        // 정확한 시각은 알 수 없다. 다음 문자 바로 앞으로 둔다.
-        occurredAt: new Date(g.next.occurredAt.getTime() - 1000),
-        rawText: [
-          `잔액으로 계산한 ${g.gap > 0 ? "입금" : "출금"}입니다 (${g.gap > 0 ? "입금" : "출금"} 문자가 오지 않았습니다).`,
-          `· ${shortWhen(g.prev.occurredAt)} 문자 뒤 잔액: ${won(g.prev.balance ?? 0)}`,
-          `· ${shortWhen(g.next.occurredAt)} ${g.next.direction === "IN" ? "입금" : "출금"} ${won(g.next.amount)} 전 잔액: ${won(g.expectedBefore)}`,
-          `· 차이: ${g.gap > 0 ? "+" : "−"}${won(Math.abs(g.gap))}`,
-          "두 문자 사이에 여러 건이 오갔다면 합친 금액입니다.",
-        ].join("\n"),
-        source: "BALANCE",
-        dedupKey: gapKey(g.prev.id, g.next.id),
-      })),
+      data: fresh.map((g) => gapRow(churchId, g)),
       skipDuplicates: true,
     });
     created.push(...rows);
   }
   return created;
+}
+
+/**
+ * 두 번 적힌 것으로 보이는 기록: '문자 없이 오간 돈' 으로 적었는데 그 거래의 문자가 따로 있는 것.
+ * (한 통장의 문자를 다른 은행 것으로 잘못 읽었거나, 문자가 늦게 들어온 경우에 생긴다)
+ */
+export async function findDoubleCounted(churchId: string, db: Tx | typeof prisma = prisma) {
+  const gapAlerts = await db.bankAlert.findMany({
+    where: {
+      churchId,
+      source: "BALANCE",
+      OR: [{ status: "PENDING" }, { offeringId: { not: null } }, { expenseId: { not: null } }],
+    },
+    include: {
+      offering: { include: { account: true, member: true } },
+      expense: { include: { account: true } },
+    },
+    orderBy: { occurredAt: "desc" },
+  });
+  if (gapAlerts.length === 0) return [];
+
+  const messages = await db.bankAlert.findMany({
+    where: { churchId, source: { not: "BALANCE" }, balance: { not: null } },
+  });
+  return supersededGaps(gapAlerts, messages).filter(({ alert }) => {
+    // 사람이 금액을 고치거나 나눠 놓은 기록은 건드리지 않는다.
+    const record = alert.offering ?? alert.expense;
+    return !record || record.amount === alert.amount;
+  });
+}
+
+/** 두 번 적힌 기록을 고른 만큼 지운다. 그래도 비는 곳은 확인 대기 알림으로 새로 만든다. */
+export async function removeDoubleCounted(churchId: string, ids: string[], userId: string) {
+  const { count, images } = await prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bank:${churchId}`}))`;
+      const wanted = new Set(ids);
+      const targets = (await findDoubleCounted(churchId, tx)).filter((t) => wanted.has(t.alert.id));
+
+      for (const { alert } of targets) {
+        const record = alert.offering ?? alert.expense;
+        await tx.bankAlert.delete({ where: { id: alert.id } });
+        if (alert.offering) await tx.offering.delete({ where: { id: alert.offering.id } });
+        if (alert.expense) await tx.expense.delete({ where: { id: alert.expense.id } });
+        if (record) {
+          await tx.auditLog.create({
+            data: {
+              churchId,
+              action: "DELETE",
+              entity: alert.offering ? "Offering" : "Expense",
+              entityId: record.id,
+              summary: `두 번 적힌 ${alert.offering ? "수입" : "지출"} 삭제: ${record.account.name} ${won(record.amount)}`,
+              userId,
+            },
+          });
+        }
+      }
+
+      const missing = targets.flatMap((t) => t.missing);
+      if (missing.length > 0) {
+        await tx.bankAlert.createMany({ data: missing.map((g) => gapRow(churchId, g)), skipDuplicates: true });
+      }
+      return { count: targets.length, images: targets.map((t) => t.alert.expense?.receiptUrl) };
+    },
+    { timeout: 20_000, maxWait: 20_000 },
+  );
+  for (const url of images) if (url) await deleteImage(url).catch(() => {});
+  return count;
 }
 
 /**

@@ -2,10 +2,12 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireFinance, canManageFinance } from "@/lib/auth";
 import { getBalanceBefore, getCurrentBalance, getYearAdjustment, getYearSummary, monthRange } from "@/lib/finance";
-import { accountTag } from "@/lib/bank-balance";
+import { findDoubleCounted } from "@/lib/bank";
+import { latestBalances } from "@/lib/bank-balance";
 import { won, ymd, ymdDash } from "@/lib/format";
 import { AmountInput, ConfirmSubmitButton, SubmitButton } from "@/components/form";
 import { deleteAdjustment, reconcileBalance } from "./actions";
+import { deleteDoubleCounted } from "./bank/actions";
 import { Alert, Card, CardTitle, PageHeader, StatCard } from "@/components/ui";
 import { YearSelect } from "@/components/year-select";
 import { BreakdownBars, MonthlyIncomeExpenseChart } from "@/components/charts";
@@ -16,7 +18,7 @@ export const metadata = { title: "회계 관리" };
 export default async function FinancePage({
   searchParams,
 }: {
-  searchParams: Promise<{ year?: string; ok?: string; error?: string }>;
+  searchParams: Promise<{ year?: string; ok?: string; error?: string; n?: string }>;
 }) {
   const staff = await requireFinance();
   const sp = await searchParams;
@@ -59,7 +61,7 @@ export default async function FinancePage({
   ]);
 
   // 장부 전체 잔액과, 은행 문자에 찍힌 통장 잔액(통장마다 가장 최근 문자)
-  const [current, carried, yearAdjusted, adjustments, bankAlerts, waiting] = await Promise.all([
+  const [current, carried, yearAdjusted, adjustments, bankAlerts, waiting, doubled] = await Promise.all([
     getCurrentBalance(staff.churchId),
     getBalanceBefore(staff.churchId, new Date(year, 0, 1)),
     getYearAdjustment(staff.churchId, year),
@@ -73,7 +75,16 @@ export default async function FinancePage({
       where: { churchId: staff.churchId, balance: { not: null }, source: { not: "BALANCE" } },
       orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }],
       take: 500,
-      select: { balance: true, bankName: true, rawText: true, occurredAt: true },
+      select: {
+        id: true,
+        direction: true,
+        amount: true,
+        balance: true,
+        bankName: true,
+        rawText: true,
+        occurredAt: true,
+        createdAt: true,
+      },
     }),
     // 아직 장부에 넣지 않은 알림 (읽지 못한 문자 포함)
     prisma.bankAlert.groupBy({
@@ -81,28 +92,23 @@ export default async function FinancePage({
       where: { churchId: staff.churchId, status: { in: ["PENDING", "UNREAD"] } },
       _count: { _all: true },
     }),
+    findDoubleCounted(staff.churchId),
   ]);
-  const latest = new Map<string, { bank: string; tag: string | null; when: Date; balance: number }>();
-  for (const a of bankAlerts) {
-    const tag = accountTag(a.rawText);
-    const key = `${a.bankName ?? ""}|${tag ?? ""}`;
-    if (latest.has(key)) continue;
-    latest.set(key, { bank: a.bankName ?? "통장", tag, when: a.occurredAt, balance: a.balance! });
-  }
-  // 같은 은행 문자인데 어떤 문자에는 계좌번호가 없으면 한 통장이 두 번 더해진다.
-  // 계좌번호가 찍힌 통장이 있는 은행에서는 번호 없는 문자를 빼고 센다.
-  const tagged = new Set([...latest.values()].filter((b) => b.tag).map((b) => b.bank));
-  const bankAccounts = [...latest.values()]
-    .filter((b) => b.tag || !tagged.has(b.bank))
-    .map((b) => {
-      const d = b.when;
-      return {
-        label: b.tag ? `${b.bank}(${b.tag})` : b.bank,
-        when: `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`,
-        balance: b.balance,
-      };
-    });
+  const bankAccounts = latestBalances(bankAlerts).map((b) => {
+    const d = b.when;
+    return {
+      label: b.tag ? `${b.bank}(${b.tag})` : b.bank,
+      when: `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`,
+      balance: b.balance,
+    };
+  });
   const bankTotal = bankAccounts.length ? bankAccounts.reduce((s, b) => s + b.balance, 0) : null;
+
+  // 두 번 적힌 기록을 지우면 장부가 얼마가 되는지
+  const doubledEffect = doubled.reduce(
+    (s, { alert }) => s + (alert.expense?.amount ?? 0) - (alert.offering?.amount ?? 0),
+    0,
+  );
 
   const pendingCount = waiting.find((w) => w.status === "PENDING")?._count._all ?? 0;
   const unreadCount = waiting.find((w) => w.status === "UNREAD")?._count._all ?? 0;
@@ -218,6 +224,13 @@ export default async function FinancePage({
             <Alert tone="income">잔액 조정을 지웠습니다.</Alert>
           </div>
         )}
+        {sp.ok === "double" && (
+          <div className="mb-4">
+            <Alert tone={Number(sp.n) > 0 ? "income" : "warn"}>
+              {Number(sp.n) > 0 ? `두 번 적힌 기록 ${Number(sp.n)}건을 지웠습니다.` : "지운 기록이 없습니다."}
+            </Alert>
+          </div>
+        )}
         {sp.error === "balance" && (
           <div className="mb-4">
             <Alert tone="warn">통장 잔액을 숫자로 입력해 주세요.</Alert>
@@ -264,6 +277,51 @@ export default async function FinancePage({
           </div>
         )}
 
+        {canEdit && doubled.length > 0 && (
+          <form action={deleteDoubleCounted} className="mt-4 rounded-xl border border-warn px-4 py-3">
+            <p className="text-sm font-semibold text-ink">두 번 적힌 것으로 보이는 기록 {doubled.length}건</p>
+            <p className="tnum mt-1 text-xs leading-relaxed text-ink-3">
+              &apos;문자 없이 오간 돈&apos;으로 적었는데, 그 거래의 은행 문자가 따로 와서 이미 적혀 있습니다.
+              {doubledEffect !== 0 && ` 모두 지우면 장부가 ${won(current.balance + doubledEffect)}이 됩니다.`}
+            </p>
+            <ul className="mt-2 max-h-80 divide-y divide-line overflow-y-auto text-sm">
+              {doubled.map(({ alert: a, between }) => (
+                <li key={a.id}>
+                  <label className="flex items-center gap-3 py-2">
+                    <input type="checkbox" name="id" value={a.id} defaultChecked className="shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-ink-2">
+                        {ymd(a.occurredAt)} ·{" "}
+                        {a.offering
+                          ? `${a.offering.account.name}${a.offering.member ? ` · ${a.offering.member.name}` : ""}`
+                          : (a.expense?.account.name ?? "아직 기록 전")}
+                      </span>
+                      <span className="tnum block text-xs text-ink-3">
+                        {`이미 적힌 문자: ${between
+                          .slice(0, 3)
+                          .map((b) => `${b.counterparty ?? "이름 없음"} ${b.direction === "IN" ? "+" : "−"}${won(b.amount)}`)
+                          .join(", ")}${between.length > 3 ? ` 외 ${between.length - 3}건` : ""}`}
+                      </span>
+                    </span>
+                    <span
+                      className={`tnum shrink-0 font-semibold ${a.direction === "IN" ? "text-income" : "text-expense"}`}
+                    >
+                      {a.direction === "IN" ? "+" : "−"}
+                      {won(a.amount)}
+                    </span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <ConfirmSubmitButton
+              message="고른 기록을 장부에서 지울까요? 은행 문자로 적힌 원래 기록은 그대로 남습니다."
+              className="btn btn-primary btn-sm mt-2 w-full"
+            >
+              고른 기록 지우기
+            </ConfirmSubmitButton>
+          </form>
+        )}
+
         {canEdit && bankTotal !== current.balance && (
           <div className="mt-4 space-y-3 border-t border-line pt-4">
             {bankPending > 0 && (
@@ -282,11 +340,12 @@ export default async function FinancePage({
               </Link>
             )}
 
-            <details className="rounded-xl bg-surface-2 px-4 py-3" open={bankPending === 0}>
+            <details className="rounded-xl bg-surface-2 px-4 py-3" open={bankPending === 0 && doubled.length === 0}>
               <summary className="cursor-pointer text-sm font-semibold text-ink">통장 잔액에 맞추기</summary>
               <p className="mt-2 text-xs leading-relaxed text-ink-3">
                 앱을 쓰기 전부터 통장에 있던 돈, 문자 없이 붙은 이자·수수료처럼 헌금·지출로 적기 어려운 차이를
-                &apos;잔액 조정&apos; 한 건으로 적어 장부를 통장에 맞춥니다. 헌금·지출 결산에는 들어가지 않습니다.
+                &apos;잔액 조정&apos; 한 건으로 적어 장부를 통장에 맞춥니다. 헌금·지출 결산에는 들어가지 않습니다. 아래 금액은 마지막 은행 문자의 잔액이니, 은행 앱에서 보이는 금액과
+                다르면 고쳐 적어 주세요.
                 {bankPending > 0 && (
                   <strong className="mt-1 block text-warn">
                     알림함을 정리하지 않고 맞추면, 나중에 그 알림을 기록할 때 그만큼 다시 어긋납니다.
@@ -298,7 +357,7 @@ export default async function FinancePage({
                   <span className="mb-1 block font-semibold text-ink-2">지금 통장에 있는 돈 (모든 통장 합계)</span>
                   <AmountInput name="bankBalance" defaultValue={bankTotal} required />
                 </label>
-                <label className="block text-sm">
+                <label className="block min-w-0 text-sm">
                   <span className="mb-1 block font-semibold text-ink-2">기준 날짜</span>
                   <input type="date" name="date" defaultValue={ymdDash(now)} className="field" />
                 </label>
