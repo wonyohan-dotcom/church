@@ -11,7 +11,8 @@ import { GiverButton, GiverPickerProvider } from "@/components/giver-picker";
 import { SubmitButton } from "@/components/form";
 import { IconPlus, IconSearch } from "@/components/icons";
 import { YearSelect } from "@/components/year-select";
-import { assignOfferingTo } from "../../actions";
+import { assignOfferingTo, convertToOffering } from "../../actions";
+import { ToOfferingForm } from "./to-offering-form";
 
 export const metadata = { title: "헌금자별 결산" };
 
@@ -21,6 +22,7 @@ const OK: Record<string, string> = {
   moved: "헌금을 이 교인 앞으로 가져왔습니다.",
   updated: "저장했습니다.",
   deleted: "헌금을 지웠습니다.",
+  converted: "헌금으로 바꿨습니다. 기부금영수증 금액에 들어갑니다.",
 };
 
 const offeringSelect = {
@@ -34,6 +36,7 @@ const offeringSelect = {
   account: { select: { name: true, deductible: true } },
   member: { select: { id: true, name: true } },
   coGivers: { select: { member: { select: { id: true, name: true } } } },
+  bankAlert: { select: { counterparty: true } },
 } as const;
 
 export default async function GiverDetailPage({
@@ -41,7 +44,7 @@ export default async function GiverDetailPage({
   searchParams,
 }: {
   params: Promise<{ memberId: string }>;
-  searchParams: Promise<{ year?: string; back?: string; find?: string; ok?: string }>;
+  searchParams: Promise<{ year?: string; back?: string; find?: string; ok?: string; error?: string }>;
 }) {
   const staff = await requireFinance();
   const { memberId } = await params;
@@ -65,7 +68,7 @@ export default async function GiverDetailPage({
   const find = (sp.find ?? "").trim();
   const findAmount = /^[\d,]+$/.test(find) ? Number(find.replace(/,/g, "")) : null;
 
-  const [mine, shared, candidates, members] = await Promise.all([
+  const [mine, shared, candidates, members, accounts, issued] = await Promise.all([
     prisma.offering.findMany({
       where: { ...inYear, memberId: unassigned ? null : memberId },
       select: offeringSelect,
@@ -110,15 +113,33 @@ export default async function GiverDetailPage({
       select: { id: true, name: true, position: true, status: true, district: { select: { name: true } } },
       orderBy: [{ status: "asc" }, { name: "asc" }],
     }),
+    prisma.account.findMany({
+      where: { churchId: staff.churchId, type: "INCOME", deductible: true, active: true },
+      orderBy: { sortOrder: "asc" },
+      select: { id: true, name: true },
+    }),
+    unassigned
+      ? Promise.resolve(null)
+      : prisma.donationReceipt.findFirst({
+          where: { churchId: staff.churchId, memberId, year, status: "ISSUED" },
+          select: { id: true },
+        }),
   ]);
 
   const total = mine.reduce((s, o) => s + o.amount, 0);
   const deductible = mine.filter((o) => o.account.deductible).reduce((s, o) => s + o.amount, 0);
+  // 이 교인 앞으로 적혀 있지만 영수증 대상이 아닌 항목(내부이체·환불 등)
+  const left = unassigned ? [] : mine.filter((o) => !o.account.deductible);
   const here = `/finance/givers/${memberId}?year=${year}${find ? `&find=${encodeURIComponent(find)}` : ""}&back=${encodeURIComponent(back)}`;
   const title = unassigned ? "교인과 잇지 않은 헌금" : member!.name;
 
   type Row = (typeof mine)[number];
   const givers = (o: Row) => [...(o.member ? [o.member] : []), ...o.coGivers.map((g) => g.member)];
+  // 은행 문자에 찍힌 입금자. 다른 사람이 대신 넣은 헌금을 알아볼 수 있게 보여 준다.
+  const depositor = (o: Row) => {
+    const who = o.bankAlert?.counterparty;
+    return who && who !== o.donorName && who !== o.member?.name ? `입금자 ${who}` : null;
+  };
   const line = (o: Row, actions: React.ReactNode, sub?: string) => (
     <li key={o.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
       <span className="min-w-0 flex-1">
@@ -130,6 +151,7 @@ export default async function GiverDetailPage({
           {[
             PAYMENT_METHODS[o.method as PaymentMethod] ?? o.method,
             o.donorName && `적힌 이름 ${o.donorName}`,
+            depositor(o),
             sub,
             o.note,
           ]
@@ -181,10 +203,48 @@ export default async function GiverDetailPage({
         </div>
       )}
 
+      {sp.error === "convert" && (
+        <div className="mb-5">
+          <Alert tone="warn">바꿀 입금과 헌금 항목을 골라 주세요.</Alert>
+        </div>
+      )}
+
       <div className="mb-5 grid grid-cols-2 gap-3">
         <StatCard label={`${year}년 합계`} value={won(total)} sub={`${mine.length}건`} tone="income" />
-        <StatCard label={unassigned ? "정해야 할 건수" : "기부금영수증 대상"} value={unassigned ? `${mine.length}건` : won(deductible)} />
+        <StatCard
+          label={unassigned ? "정해야 할 건수" : "기부금영수증 대상"}
+          value={unassigned ? `${mine.length}건` : won(deductible)}
+          sub={left.length > 0 ? `빠진 금액 ${won(total - deductible)}` : undefined}
+        />
       </div>
+
+      {left.length > 0 && accounts.length > 0 && (
+        <Card padded={false} className="mb-5">
+          <div className="p-5 pb-2">
+            <CardTitle>영수증에서 빠진 입금 {left.length}건</CardTitle>
+            <p className="-mt-2 text-xs leading-relaxed text-ink-3">
+              내부이체처럼 헌금이 아닌 항목으로 적혀 있어 기부금영수증에 들어가지 않습니다. 현금으로 받은 헌금을 대신
+              입금한 것처럼 실제로는 이 교인의 헌금인 것만 골라 바꿔 주세요. 교회 잔액은 바뀌지 않습니다.
+            </p>
+            {issued && (
+              <p className="mt-2 text-xs font-semibold text-warn">
+                {year}년 영수증을 이미 발급했습니다. 바꾼 뒤 영수증을 다시 발급해야 금액이 맞습니다.
+              </p>
+            )}
+          </div>
+          <ToOfferingForm
+            key={left.map((o) => o.id).join()}
+            rows={left.map((o) => ({
+              id: o.id,
+              amount: o.amount,
+              label: `${ymd(o.date)} ${o.account.name}`,
+              sub: [depositor(o) ?? (o.donorName && `적힌 이름 ${o.donorName}`), o.note].filter(Boolean).join(" · "),
+            }))}
+            accounts={accounts}
+            action={convertToOffering.bind(null, memberId, here)}
+          />
+        </Card>
+      )}
 
       <Card padded={false} className="mb-5">
         <div className="p-5 pb-2">

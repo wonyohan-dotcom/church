@@ -727,3 +727,54 @@ export async function assignOfferingTo(offeringId: string, memberId: string, bac
   const to = safeBack(back);
   redirect(to ? backWith(to, "ok=moved") : `/finance/givers/${member.id}?ok=moved`);
 }
+
+/**
+ * 내부이체 등으로 적혀 영수증에서 빠진 입금을 골라 헌금 항목으로 바꾼다.
+ * 예: 교인이 현금으로 드린 헌금을 다른 사람이 교회 통장에 대신 넣은 경우.
+ * 금액·날짜·헌금자는 그대로라 교회 잔액은 바뀌지 않는다.
+ */
+export async function convertToOffering(memberId: string, back: string | null, formData: FormData) {
+  const user = await requireFinance();
+  const to = safeBack(back) ?? `/finance/givers/${memberId}`;
+  const ids = formData.getAll("id").map(String);
+  const method = formData.get("method") === "TRANSFER" ? "TRANSFER" : "CASH";
+  const account = await prisma.account.findFirst({
+    where: {
+      id: str(formData.get("accountId")) ?? "",
+      churchId: user.churchId,
+      type: "INCOME",
+      deductible: true,
+      active: true,
+    },
+    select: { id: true, name: true },
+  });
+  if (!account || ids.length === 0) redirect(backWith(to, "error=convert"));
+
+  const rows = await prisma.offering.findMany({
+    where: { id: { in: ids }, churchId: user.churchId, memberId, account: { deductible: false } },
+    include: { account: true, member: { select: { name: true } } },
+  });
+  if (rows.length === 0) redirect(backWith(to, "error=convert"));
+
+  await prisma.offering.updateMany({
+    where: { id: { in: rows.map((r) => r.id) }, churchId: user.churchId },
+    data: { accountId: account.id, method },
+  });
+  for (const r of rows) {
+    await logAudit({
+      churchId: user.churchId,
+      action: "UPDATE",
+      entity: "Offering",
+      entityId: r.id,
+      summary: `헌금으로 바꿈: ${r.member?.name ?? "무명"} ${won(r.amount)} ${r.account.name} → ${account.name}`,
+      userId: user.id,
+    });
+  }
+
+  revalidatePath("/finance");
+  revalidatePath("/finance/givers");
+  revalidatePath("/finance/offerings");
+  revalidatePath("/receipts");
+  revalidatePath("/my");
+  redirect(backWith(to, "ok=converted"));
+}
