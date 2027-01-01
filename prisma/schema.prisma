@@ -56,6 +56,7 @@ model Church {
   historyPhotos HistoryPhoto[]
   auditLogs     AuditLog[]
   bankAlerts    BankAlert[]
+  balanceAdjustments BalanceAdjustment[]
   attendance    AttendanceRecord[]
   visits        Visit[]
   posts         Post[]
@@ -555,6 +556,25 @@ model BankAlert {
   @@unique([churchId, dedupKey])
   @@index([churchId, status, occurredAt])
   @@index([churchId, counterparty])
+}
+
+/// 잔액 조정: 장부(헌금−지출)와 실제 통장 잔액의 차이를 메우는 기록.
+/// 앱을 쓰기 전부터 통장에 있던 돈(시작 잔액)이나 문자 없이 오간 이자·수수료처럼
+/// 헌금·지출로 적기 어려운 돈을 여기에 적는다. 수입·지출 결산에는 넣지 않고 잔액에만 더한다.
+model BalanceAdjustment {
+  id     String   @id @default(cuid())
+  date   DateTime
+  amount Int // 더할 돈은 +, 뺄 돈은 −
+  note   String?
+
+  churchId String
+  church   Church @relation(fields: [churchId], references: [id], onDelete: Cascade)
+
+  createdById String?
+
+  createdAt DateTime @default(now())
+
+  @@index([churchId, date])
 }
 
 // ─────────────────────────────────────────────

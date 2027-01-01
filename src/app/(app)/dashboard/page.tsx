@@ -2,7 +2,7 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requireStaff, canManageFinance, canPastoral } from "@/lib/auth";
 import { getChurch } from "@/lib/church";
-import { getYearSummary, monthRange } from "@/lib/finance";
+import { getCurrentBalance, getYearSummary, monthRange } from "@/lib/finance";
 import { findAbsentees, sundayTrend } from "@/lib/attendance";
 import { findLinkable } from "@/lib/offering-givers";
 import { ABSENCE_ALERT_WEEKS, HISTORY_CATEGORIES, NEWCOMER_DAYS, type HistoryCategory } from "@/lib/constants";
@@ -112,13 +112,12 @@ export default async function DashboardPage({
           where: { churchId: staff.churchId, date: monthRange(year, month) },
           _sum: { amount: true },
         }),
-        prisma.offering.aggregate({ where: { churchId: staff.churchId }, _sum: { amount: true } }),
-        prisma.expense.aggregate({ where: { churchId: staff.churchId }, _sum: { amount: true } }),
-      ]).then(([summary, mIn, mOut, allIn, allOut]) => ({
+        getCurrentBalance(staff.churchId),
+      ]).then(([summary, mIn, mOut, current]) => ({
         summary,
         monthIncome: mIn._sum.amount ?? 0,
         monthExpense: mOut._sum.amount ?? 0,
-        balance: (allIn._sum.amount ?? 0) - (allOut._sum.amount ?? 0),
+        balance: current.balance,
       }))
     : null;
 
