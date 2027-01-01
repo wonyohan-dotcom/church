@@ -3,13 +3,14 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/prisma";
-import { getSession, requireUser, requireStaff } from "@/lib/auth";
+import { getSession, requireFinance, requireUser, requireStaff } from "@/lib/auth";
 import { getChurch, logAudit } from "@/lib/church";
 import { getMemberYearOfferings } from "@/lib/finance";
 import { encryptSensitive, normalizeRegNo } from "@/lib/crypto";
 import { STAFF_ROLES } from "@/lib/constants";
 import { str, won } from "@/lib/format";
 import { notifyMember, notifyRoles } from "@/lib/push";
+import { getReceiptTargets, savedRegNoEnc } from "@/lib/receipt-targets";
 
 /** 연도별 일련번호. 예: 2026-0001 */
 async function nextReceiptNo(churchId: string, year: number): Promise<string> {
@@ -55,18 +56,42 @@ export async function requestReceipt(formData: FormData) {
     redirect("/my/receipts?error=year");
   }
 
-  const regNoRaw = String(formData.get("regNo") ?? "");
-  const regNo = normalizeRegNo(regNoRaw);
-  if (!regNo) redirect("/my/receipts?error=regno");
-
-  // 주소 검색으로 채운 도로명 주소와 직접 적은 상세 주소를 한 줄로 합친다.
-  const address = [str(formData.get("address")), str(formData.get("addressDetail"))]
-    .filter(Boolean)
-    .join(" ");
-  if (!address) redirect("/my/receipts?error=address");
+  // 주민등록번호 처리 안내에 동의해야 신청할 수 있다.
+  if (formData.get("agree") !== "1") redirect("/my/receipts?error=agree");
 
   const member = await prisma.member.findUnique({ where: { id: user.memberId } });
   if (!member) redirect("/my?error=no-member");
+
+  // 새로 적은 번호가 없으면 지난 영수증에 적었던 번호를 다시 쓴다.
+  const regNoRaw = String(formData.get("regNo") ?? "");
+  const regNo = normalizeRegNo(regNoRaw);
+  const regNoEnc = regNo
+    ? encryptSensitive(regNo)
+    : !regNoRaw.trim() && formData.get("useSaved") === "1"
+      ? await savedRegNoEnc(member.id)
+      : null;
+  if (!regNoEnc) redirect("/my/receipts?error=regno");
+
+  // 주소 검색으로 채운 도로명 주소와 직접 적은 상세 주소를 한 줄로 합친다.
+  const road = str(formData.get("address"));
+  const detail = str(formData.get("addressDetail"));
+  const address = [road, detail].filter(Boolean).join(" ");
+  if (!address) redirect("/my/receipts?error=address");
+  const phone = str(formData.get("phone"));
+
+  // 적은 주소·연락처를 교적에도 반영한다 (관리자 화면의 교인 정보가 함께 바뀐다).
+  if (formData.get("saveToMember") === "1") {
+    const postal = str(formData.get("postalCode"));
+    await prisma.member.update({
+      where: { id: member.id },
+      data: {
+        address: road,
+        addressDetail: detail,
+        ...(postal ? { postalCode: postal } : {}),
+        ...(phone ? { phone } : {}),
+      },
+    });
+  }
 
   const existing = await prisma.donationReceipt.findUnique({
     where: { memberId_year: { memberId: member.id, year } },
@@ -91,9 +116,9 @@ export async function requestReceipt(formData: FormData) {
           requestedAt: new Date(),
           issuedAt: autoIssue ? new Date() : null,
           donorName: member.name,
-          donorRegNoEnc: encryptSensitive(regNo),
+          donorRegNoEnc: regNoEnc,
           donorAddress: address,
-          donorPhone: str(formData.get("phone")) ?? member.phone,
+          donorPhone: phone ?? member.phone,
           rejectReason: null,
         },
       })
@@ -104,9 +129,9 @@ export async function requestReceipt(formData: FormData) {
           year,
           memberId: member.id,
           donorName: member.name,
-          donorRegNoEnc: encryptSensitive(regNo),
+          donorRegNoEnc: regNoEnc,
           donorAddress: address,
-          donorPhone: str(formData.get("phone")) ?? member.phone,
+          donorPhone: phone ?? member.phone,
           status: autoIssue ? "ISSUED" : "REQUESTED",
           issuedAt: autoIssue ? new Date() : null,
         },
@@ -351,4 +376,121 @@ export async function canViewReceipt(receiptMemberId: string) {
   if (!user) return false;
   if (STAFF_ROLES.includes(user.role)) return true;
   return user.memberId === receiptMemberId;
+}
+
+/* ── 교회: 한꺼번에 발급 · 신청 안내 ───────────────────── */
+
+/**
+ * 한 해 영수증 대상 교인 모두에게 한꺼번에 발급한다.
+ * 주민등록번호는 그해 신청서나 예전 영수증에 적힌 것을 다시 쓴다.
+ * 번호가 없는 분은 건너뛴다. ('번호 없어도 발급'을 고르면 빈칸으로 발급)
+ */
+export async function issueReceiptsForYear(formData: FormData) {
+  const staff = await requireFinance();
+  const year = Number(formData.get("year"));
+  if (!Number.isInteger(year) || year < 2000 || year > new Date().getFullYear()) redirect("/receipts?error=input");
+  const includeNoRegNo = formData.get("includeNoRegNo") === "1";
+
+  const targets = await getReceiptTargets(staff.churchId, year);
+  let issued = 0;
+  let skipped = 0;
+
+  for (const t of targets) {
+    if (t.receipt?.status === "ISSUED") continue;
+    const existing = t.receipt
+      ? await prisma.donationReceipt.findUnique({ where: { id: t.receipt.id } })
+      : null;
+    const regNoEnc = existing?.donorRegNoEnc ?? (await savedRegNoEnc(t.memberId));
+    if (!regNoEnc && !includeNoRegNo) {
+      skipped++;
+      continue;
+    }
+    const member = await prisma.member.findUnique({
+      where: { id: t.memberId },
+      select: { name: true, phone: true, address: true, addressDetail: true },
+    });
+    if (!member) continue;
+    const address =
+      existing?.donorAddress ?? ([member.address, member.addressDetail].filter(Boolean).join(" ") || null);
+
+    const receipt = existing
+      ? await prisma.donationReceipt.update({
+          where: { id: existing.id },
+          data: {
+            status: "ISSUED",
+            issuedAt: new Date(),
+            issuedById: staff.id,
+            donorRegNoEnc: regNoEnc,
+            donorAddress: address,
+            rejectReason: null,
+          },
+        })
+      : await prisma.donationReceipt.create({
+          data: {
+            churchId: staff.churchId,
+            receiptNo: await nextReceiptNo(staff.churchId, year),
+            year,
+            memberId: t.memberId,
+            donorName: member.name,
+            donorRegNoEnc: regNoEnc,
+            donorAddress: address,
+            donorPhone: member.phone,
+            status: "ISSUED",
+            issuedAt: new Date(),
+            issuedById: staff.id,
+          },
+        });
+    const total = await fillReceiptItems(receipt.id, t.memberId, year);
+    issued++;
+
+    await notifyMember(t.memberId, {
+      title: "기부금영수증이 발급되었습니다",
+      body: `${year}년 귀속 · ${won(total)}. 눌러서 확인하고 인쇄하세요.`,
+      url: `/my/receipts/${receipt.id}`,
+      tag: `receipt-${receipt.id}`,
+    }).catch(() => {});
+  }
+
+  await logAudit({
+    churchId: staff.churchId,
+    action: "ISSUE",
+    entity: "DonationReceipt",
+    summary: `${year}년 기부금영수증 한꺼번에 발급: ${issued}건${skipped ? `, 주민번호 없어 건너뜀 ${skipped}명` : ""}`,
+    userId: staff.id,
+  });
+
+  revalidatePath("/receipts");
+  revalidatePath("/my/receipts");
+  redirect(`/receipts?year=${year}&ok=bulk&n=${issued}&skip=${skipped}`);
+}
+
+/** 아직 영수증을 받지 않은 교인에게 앱에서 신청하라고 알림을 보낸다. */
+export async function remindReceiptRequests(formData: FormData) {
+  const staff = await requireFinance();
+  const year = Number(formData.get("year"));
+  if (!Number.isInteger(year)) redirect("/receipts?error=input");
+
+  const targets = await getReceiptTargets(staff.churchId, year);
+  let sent = 0;
+  for (const t of targets) {
+    if (!t.hasAccount) continue;
+    if (t.receipt && (t.receipt.status === "ISSUED" || t.receipt.status === "REQUESTED")) continue;
+    await notifyMember(t.memberId, {
+      title: `${year}년 기부금영수증을 받으세요`,
+      body: `${year}년에 드린 헌금 ${won(t.deductible)}. 앱에서 주민등록번호와 주소만 적으면 바로 받을 수 있습니다.`,
+      url: "/my/receipts",
+      tag: `receipt-remind-${year}`,
+    }).catch(() => {});
+    sent++;
+  }
+
+  await logAudit({
+    churchId: staff.churchId,
+    action: "NOTIFY",
+    entity: "DonationReceipt",
+    summary: `${year}년 기부금영수증 신청 안내 알림: ${sent}명`,
+    userId: staff.id,
+  });
+
+  redirect(`/receipts?year=${year}&ok=reminded&n=${sent}`);
 }

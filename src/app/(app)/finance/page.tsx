@@ -132,6 +132,9 @@ export default async function FinancePage({
                     </span>
                   )}
                 </Link>
+                <Link href={`/finance/givers?year=${year}`} className="btn btn-ghost">
+                  헌금자별 결산
+                </Link>
                 <Link href="/finance/offerings/link" className="btn btn-ghost">
                   헌금자 이름 연결
                 </Link>

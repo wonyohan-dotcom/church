@@ -55,6 +55,13 @@ export default async function MyPage({
     }),
   ]);
 
+  // 지난해 영수증 (취소한 것은 없는 것으로 본다)
+  const lastYearReceipt =
+    (await prisma.donationReceipt.findFirst({
+      where: { churchId: user.churchId, memberId: user.memberId, year: lastYear, status: { in: ["ISSUED", "REQUESTED"] } },
+      select: { id: true, status: true, totalAmount: true },
+    })) ?? undefined;
+
   const monthly = Array.from({ length: 12 }, () => 0);
   for (const o of thisYearData.offerings) monthly[o.date.getMonth()] += o.amount;
   const maxMonth = Math.max(1, ...monthly);
@@ -75,6 +82,40 @@ export default async function MyPage({
       {sp.error === "no-member" && (
         <div className="mb-5">
           <Alert tone="warn">교적 정보가 연결되어 있지 않습니다.</Alert>
+        </div>
+      )}
+
+      {/* 지난해 영수증을 아직 받지 않았으면 맨 위에서 바로 받게 한다 (1월 연말정산) */}
+      {lastYearData.deductibleTotal > 0 && !lastYearReceipt && (
+        <Link
+          href="/my/receipts"
+          className="mb-5 flex items-center gap-4 rounded-2xl border-2 border-primary bg-surface p-5 shadow-[var(--shadow-sm)]"
+        >
+          <IconReceipt width={28} height={28} className="shrink-0 text-primary" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-semibold text-ink-2">{lastYear}년 기부금영수증</span>
+            <span className="tnum mt-0.5 block text-[1.35rem] font-bold leading-tight text-ink">
+              {won(lastYearData.deductibleTotal)}
+            </span>
+            <span className="mt-0.5 block text-xs text-ink-3">주민등록번호와 주소만 적으면 바로 받습니다</span>
+          </span>
+          <span className="btn btn-primary shrink-0">받기</span>
+        </Link>
+      )}
+      {lastYearReceipt?.status === "ISSUED" && new Date().getMonth() < 3 && (
+        <Link
+          href={`/my/receipts/${lastYearReceipt.id}`}
+          className="mb-5 flex items-center justify-between gap-3 rounded-2xl bg-income-soft px-5 py-4 text-income"
+        >
+          <span className="text-sm font-semibold">
+            {lastYear}년 기부금영수증 발급 완료 · {won(lastYearReceipt.totalAmount)}
+          </span>
+          <span className="text-sm font-semibold">열기 →</span>
+        </Link>
+      )}
+      {lastYearReceipt?.status === "REQUESTED" && (
+        <div className="mb-5 rounded-2xl bg-warn-soft px-5 py-4 text-sm font-semibold text-warn">
+          {lastYear}년 기부금영수증을 신청하셨습니다. 교회에서 확인하면 바로 알려 드립니다.
         </div>
       )}
 
@@ -113,9 +154,19 @@ export default async function MyPage({
             ))}
           </ul>
         )}
-        <Link href="/my/offerings" className="mt-4 inline-block text-sm font-semibold underline underline-offset-4">
-          내 헌금 전체 보기 →
-        </Link>
+        <div className="mt-4 flex flex-wrap gap-x-5 gap-y-2">
+          <Link href="/my/offerings" className="inline-block text-sm font-semibold underline underline-offset-4">
+            언제 얼마 드렸는지 보기 →
+          </Link>
+          {lastYearData.total > 0 && (
+            <Link
+              href={`/my/offerings?year=${lastYear}`}
+              className="inline-block text-sm font-semibold opacity-80 underline underline-offset-4"
+            >
+              {lastYear}년 내역 →
+            </Link>
+          )}
+        </div>
       </section>
 
       {balance !== null && (

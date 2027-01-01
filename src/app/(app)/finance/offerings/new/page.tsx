@@ -1,3 +1,4 @@
+import { safeBack } from "@/lib/back";
 import { prisma } from "@/lib/prisma";
 import { requireFinance } from "@/lib/auth";
 import { Alert, PageHeader } from "@/components/ui";
@@ -17,10 +18,13 @@ export default async function NewOfferingPage({
     date?: string;
     accountId?: string;
     bank?: string;
+    memberId?: string;
+    back?: string;
   }>;
 }) {
   const staff = await requireFinance();
   const sp = await searchParams;
+  const back = safeBack(sp.back);
 
   const [accounts, members] = await Promise.all([
     prisma.account.findMany({
@@ -54,7 +58,9 @@ export default async function NewOfferingPage({
         back={
           alert
             ? { href: "/finance/bank", label: "입출금 알림함" }
-            : { href: "/finance/offerings", label: "헌금 내역" }
+            : back
+              ? { href: back, label: "이전 화면" }
+              : { href: "/finance/offerings", label: "헌금 내역" }
         }
       />
 
@@ -77,7 +83,7 @@ export default async function NewOfferingPage({
         members={pickable}
         defaultDate={sp.date}
         defaultAccountId={sp.accountId ?? suggestion?.accountId ?? undefined}
-        defaultMember={pickable.find((m) => m.id === suggestion?.memberId) ?? null}
+        defaultMember={pickable.find((m) => m.id === (suggestion?.memberId ?? sp.memberId)) ?? null}
         bank={
           alert
             ? {
@@ -89,6 +95,7 @@ export default async function NewOfferingPage({
             : null
         }
         submitLabel="저장하기"
+        back={alert ? null : back}
         showRepeat
       />
     </>

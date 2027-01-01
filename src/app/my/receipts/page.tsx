@@ -18,6 +18,8 @@ import { ConfirmSubmitButton, SubmitButton } from "@/components/form";
 import { AddressFields } from "@/components/address-fields";
 import { IconChevronRight, IconReceipt } from "@/components/icons";
 import { cancelReceipt, requestReceipt } from "@/actions/receipts";
+import { savedRegNoEnc } from "@/lib/receipt-targets";
+import { decryptSensitive, maskRegNo } from "@/lib/crypto";
 
 export const metadata = { title: "기부금영수증" };
 
@@ -27,6 +29,7 @@ const MESSAGES: Record<string, { tone: "expense" | "income" | "warn"; text: stri
     text: "주민등록번호 13자리를 정확히 입력해 주세요.",
   },
   address: { tone: "expense", text: "주소를 입력해 주세요." },
+  agree: { tone: "expense", text: "주민등록번호 처리 안내를 읽고 동의해 주세요." },
   year: { tone: "expense", text: "신청 연도를 다시 선택해 주세요." },
   duplicate: {
     tone: "warn",
@@ -66,7 +69,13 @@ export default async function MyReceiptsPage({
 
   const memberId = user.memberId;
   const thisYear = new Date().getFullYear();
-  const candidateYears = [thisYear - 1, thisYear, thisYear - 2, thisYear - 3];
+  // 영수증은 한 해가 끝난 뒤 받는다. 올해 것은 12월에만 미리 받을 수 있게 한다.
+  const candidateYears = [
+    ...(new Date().getMonth() === 11 ? [thisYear] : []),
+    thisYear - 1,
+    thisYear - 2,
+    thisYear - 3,
+  ];
 
   const [member, church, receipts, yearTotals] = await Promise.all([
     prisma.member.findUnique({ where: { id: memberId } }),
@@ -76,12 +85,22 @@ export default async function MyReceiptsPage({
       orderBy: { year: "desc" },
     }),
     Promise.all(
-      candidateYears.map(async (y) => ({
-        year: y,
-        total: (await getMemberYearOfferings(memberId, y)).deductibleTotal,
-      })),
+      candidateYears.map(async (y) => {
+        const data = await getMemberYearOfferings(memberId, y);
+        return {
+          year: y,
+          total: data.deductibleTotal,
+          items: data.items.filter((i) => i.deductible),
+          from: data.offerings[0]?.date ?? null,
+          to: data.offerings[data.offerings.length - 1]?.date ?? null,
+        };
+      }),
     ),
   ]);
+
+  // 지난번 영수증에 적은 주민등록번호가 있으면 다시 적지 않아도 된다.
+  const savedEnc = await savedRegNoEnc(memberId);
+  const saved = savedEnc ? decryptSensitive(savedEnc) : null;
 
   // 아직 신청하지 않았고 헌금이 있는 연도만 신청 대상으로 보여 준다.
   const requestedYears = new Set(
@@ -121,20 +140,74 @@ export default async function MyReceiptsPage({
               </select>
             </Field>
 
-            <Field
-              label="주민등록번호"
-              required
-              hint="연말정산 서류 발급에 필요합니다. 암호화하여 안전하게 보관되며 영수증 발급 외의 용도로 쓰이지 않습니다."
-            >
-              <input
-                name="regNo"
-                className="field tnum"
-                inputMode="numeric"
-                placeholder="예) 901231-1234567"
-                maxLength={14}
+            {/* 영수증에 그대로 찍힐 헌금 내용 미리 보기 */}
+            <div className="rounded-xl border border-line">
+              {availableYears.map((y, i) => (
+                <details key={y.year} open={i === 0} className="border-b border-line px-4 py-3 last:border-b-0">
+                  <summary className="flex cursor-pointer items-center justify-between gap-3 text-sm">
+                    <span className="font-semibold text-ink">{y.year}년 영수증에 들어갈 헌금</span>
+                    <span className="tnum font-bold text-ink">{won(y.total)}</span>
+                  </summary>
+                  <ul className="mt-2 space-y-1 text-sm">
+                    {y.items.map((it) => (
+                      <li key={it.accountName} className="flex justify-between gap-3 text-ink-2">
+                        <span>
+                          {it.accountName} <span className="text-ink-3">{it.count}회</span>
+                        </span>
+                        <span className="tnum">{won(it.amount)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-xs text-ink-3">
+                    종교단체 기부금(코드 41) · 금전 · {y.year}. 01. 01. ~ {y.year}. 12. 31.
+                    {" "}
+                    <Link href={`/my/offerings?year=${y.year}`} className="text-primary underline">
+                      날짜별로 보기
+                    </Link>
+                  </p>
+                </details>
+              ))}
+            </div>
+
+            <div className="rounded-xl bg-surface-2 px-4 py-3 text-xs leading-relaxed text-ink-2">
+              <p className="font-semibold text-ink">기부금영수증(법정 서식)에 들어가는 내용</p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                <li>기부자: 성명 <strong>{member?.name}</strong>(교적 이름), 주민등록번호, 주소 — 아래에 적어 주세요</li>
+                <li>기부금 단체: {church.name}, 고유번호, 소재지 — 교회가 채웁니다</li>
+                <li>기부 내용: 위 헌금 항목별 금액 — 교회 장부에서 자동으로 채웁니다</li>
+              </ul>
+            </div>
+
+            {saved ? (
+              <Field
+                label="주민등록번호"
+                hint={`지난번에 적으신 ${maskRegNo(saved)} 번호를 그대로 씁니다. 바뀌었으면 새로 적어 주세요.`}
+              >
+                <input type="hidden" name="useSaved" value="1" />
+                <input
+                  name="regNo"
+                  className="field tnum"
+                  inputMode="numeric"
+                  placeholder={`${maskRegNo(saved)} (그대로 쓰기)`}
+                  maxLength={14}
+                />
+              </Field>
+            ) : (
+              <Field
+                label="주민등록번호"
                 required
-              />
-            </Field>
+                hint="연말정산에서 영수증을 인정받으려면 13자리 전체가 필요합니다."
+              >
+                <input
+                  name="regNo"
+                  className="field tnum"
+                  inputMode="numeric"
+                  placeholder="예) 901231-1234567"
+                  maxLength={14}
+                  required
+                />
+              </Field>
+            )}
 
             <AddressFields
               label="주소"
@@ -144,7 +217,7 @@ export default async function MyReceiptsPage({
               defaultDetail={member?.addressDetail ?? ""}
             />
 
-            <Field label="연락처">
+            <Field label="연락처" hint="발급 소식이나 확인할 일이 있을 때 연락드립니다.">
               <input
                 name="phone"
                 type="tel"
@@ -152,6 +225,22 @@ export default async function MyReceiptsPage({
                 defaultValue={member?.phone ?? ""}
               />
             </Field>
+
+            <label className="flex items-start gap-2.5 text-sm text-ink-2">
+              <input type="checkbox" name="saveToMember" value="1" defaultChecked className="mt-0.5" />
+              <span>적은 주소와 연락처로 교회의 제 교적 정보도 바꿉니다.</span>
+            </label>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-line px-4 py-3 text-sm text-ink-2">
+              <input type="checkbox" name="agree" value="1" required className="mt-0.5" />
+              <span>
+                <span className="font-semibold text-ink">주민등록번호 처리 안내 (필수)</span>
+                <span className="mt-0.5 block text-xs leading-relaxed">
+                  「소득세법」에 따라 기부금영수증을 발급하고 연말정산·국세청 제출에 쓰기 위해 주민등록번호를 받습니다.
+                  암호화해 보관하며 영수증 발급 외에는 쓰지 않습니다. 다음 해 신청 때 다시 적지 않도록 보관되며, 교회에 요청하면 지울 수 있습니다.
+                </span>
+              </span>
+            </label>
 
             <div className="rounded-xl bg-surface-2 px-4 py-3 text-xs leading-relaxed text-ink-2">
               {church.receiptAutoIssue

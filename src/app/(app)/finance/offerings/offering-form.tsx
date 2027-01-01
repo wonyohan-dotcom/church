@@ -18,6 +18,7 @@ export function OfferingForm({
   deleteAction,
   showRepeat,
   bank,
+  back,
 }: {
   action: (formData: FormData) => void | Promise<void>;
   accounts: AccountModel[];
@@ -31,11 +32,14 @@ export function OfferingForm({
   showRepeat?: boolean;
   /** 입출금 알림함에서 넘어온 경우: 알림 내용으로 칸을 채우고, 저장하면 알림과 연결한다. */
   bank?: { id: string; date: string; amount: number; donorName: string | null } | null;
+  /** 저장한 뒤 돌아갈 화면 (헌금자별 결산 등) */
+  back?: string | null;
 }) {
   return (
     <div className="space-y-5">
       <form action={action} className="space-y-5">
         {bank && <input type="hidden" name="bankAlertId" value={bank.id} />}
+        {back && <input type="hidden" name="back" value={back} />}
         <Card>
           <CardTitle>헌금 내용</CardTitle>
           <div className="space-y-4">
