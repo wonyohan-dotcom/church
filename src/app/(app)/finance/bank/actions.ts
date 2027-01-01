@@ -6,7 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { requireFinance } from "@/lib/auth";
 import { str } from "@/lib/format";
 import { ownAccountId, ownMemberId } from "@/lib/tenant";
-import { ingestBankText, newBankToken, recordAlert, suggestFor } from "@/lib/bank";
+import { ingestBankText, newBankToken, recordAlert, removeDoubleCounted, suggestFor } from "@/lib/bank";
 
 async function ownAlert(churchId: string, id: string) {
   const alert = await prisma.bankAlert.findFirst({ where: { id, churchId } });
@@ -82,6 +82,17 @@ export async function deleteBankAlert(id: string) {
   await prisma.bankAlert.deleteMany({ where: { id, churchId: user.churchId } });
   refresh();
   redirect("/finance/bank?tab=done&ok=deleted");
+}
+
+/** 회계 첫 화면에서 고른 '두 번 적힌 기록' 을 지운다. */
+export async function deleteDoubleCounted(formData: FormData) {
+  const user = await requireFinance();
+  const ids = formData.getAll("id").map(String);
+  const removed = ids.length > 0 ? await removeDoubleCounted(user.churchId, ids, user.id) : 0;
+  refresh();
+  revalidatePath("/dashboard");
+  revalidatePath("/my");
+  redirect(`/finance?ok=double&n=${removed}#reconcile`);
 }
 
 /** 은행 문자를 직접 붙여넣어 알림함에 넣는다. (단축어 없이도 쓸 수 있게) */

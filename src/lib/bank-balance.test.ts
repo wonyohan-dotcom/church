@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountTag, balanceGaps, gapKey, orderByBalance, parseGapKey } from "./bank-balance";
+import { accountTag, balanceGaps, gapKey, latestBalances, orderByBalance, parseGapKey, supersededGaps } from "./bank-balance";
 
 let n = 0;
 function tx(direction: "IN" | "OUT", amount: number, balance: number, hh: number, mm: number) {
@@ -70,4 +70,49 @@ test("잔액이 없는 문자는 건너뛴다", () => {
 test("dedupKey 로 앞뒤 알림을 되찾는다", () => {
   assert.deepEqual(parseGapKey(gapKey("cmabc123", "cmxyz789")), ["cmabc123", "cmxyz789"]);
   assert.equal(parseGapKey("3f9a0c"), null);
+});
+
+const IBK = "461***04016\n기업";
+const on = (x: ReturnType<typeof tx>, bankName: string | null, rawText = IBK, status = "RECORDED") => ({
+  ...x,
+  bankName,
+  rawText,
+  status,
+});
+
+test("은행 이름이 달리 읽혀도 계좌번호가 같으면 한 통장으로 센다", () => {
+  const list = latestBalances([
+    on(tx("OUT", 30_000, 5_971_438, 8, 0), "농협"),
+    on(tx("OUT", 10_000, 3_763_044, 9, 0), null),
+    on(tx("OUT", 10_000, 4_239_924, 10, 0), "IBK기업"),
+    on(tx("OUT", 10_000, 4_229_924, 11, 0), "IBK기업"),
+  ]);
+  assert.deepEqual(list.map((a) => [a.bank, a.tag, a.balance]), [["IBK기업", "4016", 4_229_924]]);
+});
+
+test("계좌번호가 다른 통장은 따로 센다", () => {
+  const list = latestBalances([
+    on(tx("OUT", 1_000, 100_000, 8, 0), "IBK기업"),
+    on(tx("OUT", 1_000, 200_000, 9, 0), "농협", "농협 301-****-2640-41"),
+    on(tx("OUT", 1_000, 999_999, 7, 0), "IBK기업", "기업"), // 번호 없는 문자는 두 번 세지 않는다
+  ]);
+  assert.deepEqual(list.map((a) => a.balance).sort(), [100_000, 200_000]);
+});
+
+test("그 사이 거래의 문자가 와 있는 차이 알림을 찾는다", () => {
+  const a = on(tx("OUT", 1_000, 100_000, 8, 0), "IBK기업");
+  const b = on(tx("OUT", 30_000, 70_000, 9, 0), "농협");
+  const c = on(tx("OUT", 5_000, 65_000, 10, 0), "IBK기업");
+  const d = on(tx("OUT", 5_000, 50_000, 11, 0), "IBK기업"); // 진짜로 10,000원이 빈다
+  const wrong = { dedupKey: gapKey(a.id, c.id) };
+  const right = { dedupKey: gapKey(c.id, d.id) };
+
+  const found = supersededGaps([wrong, right], [a, b, c, d]);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].alert, wrong);
+  assert.deepEqual(found[0].between.map((x) => x.id), [b.id]);
+  assert.deepEqual(found[0].missing, []);
+
+  // 사이 거래를 '장부와 무관' 으로 넘겼으면 건드리지 않는다.
+  assert.equal(supersededGaps([wrong], [a, { ...b, status: "IGNORED" }, c, d]).length, 0);
 });

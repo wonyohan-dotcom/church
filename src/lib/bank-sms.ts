@@ -68,7 +68,6 @@ const MAX_AMOUNT = 2_000_000_000; // Int 범위 안쪽. 이보다 큰 숫자는 
 export function parseBankMessage(text: string, now: Date = new Date()): ParsedBankMessage | null {
   if (!text) return null;
   const raw = text.replace(/\r\n?/g, "\n").slice(0, 2000);
-  const bankName = findBank(raw);
 
   // [Web발신], [KB] 처럼 괄호로 둘러싼 머리말은 이름 후보를 헷갈리게 하므로 지운다.
   const cleaned = raw.replace(/\[[^\]\n]{0,20}\]/g, " ");
@@ -86,7 +85,7 @@ export function parseBankMessage(text: string, now: Date = new Date()): ParsedBa
       amount: fix.amount,
       balance: balance !== null && Math.abs(balance) <= MAX_AMOUNT ? balance : null,
       counterparty: correctionLabel(cleaned, fix.direction),
-      bankName,
+      bankName: findBank(raw, null),
       occurredAt: findDate(cleaned, now),
     };
   }
@@ -94,12 +93,13 @@ export function parseBankMessage(text: string, now: Date = new Date()): ParsedBa
   const deal = findDeal(cleaned);
   if (!deal) return null;
 
+  const counterparty = findCounterparty(cleaned, deal.start, deal.end);
   return {
     direction: deal.direction,
     amount: deal.amount,
     balance: balance !== null && Math.abs(balance) <= MAX_AMOUNT ? balance : null,
-    counterparty: findCounterparty(cleaned, deal.start, deal.end),
-    bankName,
+    counterparty,
+    bankName: findBank(raw, counterparty),
     occurredAt: findDate(cleaned, now),
   };
 }
@@ -133,7 +133,20 @@ function correctionLabel(text: string, direction: "IN" | "OUT"): string {
   return direction === "IN" ? "출금 정정(되돌려 받음)" : "입금 정정(되돌려 줌)";
 }
 
-function findBank(text: string): string | null {
+/**
+ * 문자를 보낸 은행. 거래 상대 이름에 든 은행 이름("농협하나로마트")에 속지 않도록
+ * 맨 끝 줄에 은행 이름만 있으면 그것을, 아니면 상대 이름을 뺀 나머지에서 찾는다.
+ */
+function findBank(raw: string, counterparty: string | null): string | null {
+  const lastLine = raw.trim().split("\n").at(-1)!.trim();
+  if (BANK_WORDS.has(lastLine)) {
+    const bank = matchBank(`${lastLine}은행`) ?? matchBank(lastLine);
+    if (bank) return bank;
+  }
+  return matchBank(counterparty ? raw.split(counterparty).join(" ") : raw);
+}
+
+function matchBank(text: string): string | null {
   for (const [re, name] of BANKS) if (re.test(text)) return name;
   return null;
 }

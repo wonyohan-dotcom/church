@@ -195,3 +195,12 @@ test("읽지 못해도 은행 문자처럼 보이면 보관 대상", () => {
   assert.equal(looksLikeBankText("[Web발신] 입금 50,000원 잔액 1,000원 홍길동"), true);
   assert.equal(looksLikeBankText("인증번호 123456"), false);
 });
+
+test("거래 상대 이름에 든 은행 이름에 속지 않는다", () => {
+  check("[Web발신]\n2026/11/23 08:58\n출금 30,000원\n잔액 5,971,438원\n농협하나로마트\n461***04016\n기업", {
+    direction: "OUT", amount: 30000, counterparty: "농협하나로마트", bankName: "IBK기업",
+  });
+  check("[Web발신]\n2026/11/23 08:58\n출금 30,000원\n잔액 5,971,438원\n농협\n461***04016\n기업", {
+    direction: "OUT", amount: 30000, bankName: "IBK기업",
+  });
+});
