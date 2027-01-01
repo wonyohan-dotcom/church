@@ -75,7 +75,8 @@ export async function createOffering(formData: FormData) {
       `/finance/offerings/new?ok=1&date=${formData.get("date")}&accountId=${accountId}`,
     );
   }
-  redirect("/finance/offerings?ok=created");
+  const back = safeBack(str(formData.get("back")));
+  redirect(back ? backWith(back, "ok=created") : "/finance/offerings?ok=created");
 }
 
 export async function updateOffering(id: string, back: string | null, formData: FormData) {
@@ -613,4 +614,116 @@ export async function deleteAdjustment(formData: FormData) {
   revalidatePath("/dashboard");
   revalidatePath("/my");
   redirect("/finance?ok=adjust-deleted#reconcile");
+}
+
+/* ── 헌금 나누기 · 넘기기 (헌금자별 결산) ──────────────────────────── */
+
+/**
+ * 헌금 한 건을 여러 사람 몫으로 나눈다.
+ * 예: 남편 통장에서 들어온 10만 원 → 남편 6만 원, 아내 4만 원.
+ * 첫째 몫은 원래 헌금을 고쳐 쓰고(은행 알림 연결이 그대로 남는다), 나머지는 새 헌금으로 만든다.
+ * 몫의 합은 원래 금액과 같아야 한다.
+ */
+export async function splitOffering(offeringId: string, back: string | null, formData: FormData) {
+  const user = await requireFinance();
+  const offering = await prisma.offering.findFirst({
+    where: { id: offeringId, churchId: user.churchId },
+    include: { account: true },
+  });
+  if (!offering) redirect("/finance/givers");
+
+  const self = `/finance/offerings/${offeringId}/split${back ? `?back=${encodeURIComponent(back)}` : ""}`;
+  const fail = (code: string) => redirect(`${self}${self.includes("?") ? "&" : "?"}error=${code}`);
+
+  const count = Math.min(20, Math.max(0, parseIntOr(formData.get("count"))));
+  const parts: { memberId: string | null; amount: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    const amount = parseIntOr(formData.get(`amount_${i}`));
+    const picked = str(formData.get(`memberId_${i}`));
+    if (amount === 0 && !picked) continue; // 빈 줄
+    if (amount <= 0) fail("amount");
+    const memberId = await ownMemberId(user.churchId, picked);
+    parts.push({ memberId, amount });
+  }
+  if (parts.length < 2) fail("parts");
+  if (parts.reduce((s, p) => s + p.amount, 0) !== offering.amount) fail("sum");
+
+  const note = [offering.note, `${won(offering.amount)}을 ${parts.length}몫으로 나눔`].filter(Boolean).join(" · ");
+  const [first, ...rest] = parts;
+  const created = await prisma.$transaction(async (tx) => {
+    await tx.offeringGiver.deleteMany({ where: { offeringId } });
+    await tx.offering.update({
+      where: { id: offeringId },
+      data: { amount: first.amount, memberId: first.memberId, giversConfirmed: true, note },
+    });
+    return Promise.all(
+      rest.map((p) =>
+        tx.offering.create({
+          data: {
+            churchId: user.churchId,
+            date: offering.date,
+            amount: p.amount,
+            accountId: offering.accountId,
+            memberId: p.memberId,
+            giversConfirmed: true,
+            donorName: offering.donorName,
+            method: offering.method,
+            note,
+            createdById: user.id,
+          },
+          select: { id: true },
+        }),
+      ),
+    );
+  });
+
+  const ids = [...new Set(parts.map((p) => p.memberId).filter((m): m is string => !!m))];
+  const names = new Map(
+    (await prisma.member.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })).map((m) => [m.id, m.name]),
+  );
+  await logAudit({
+    churchId: user.churchId,
+    action: "UPDATE",
+    entity: "Offering",
+    entityId: offeringId,
+    summary: `헌금 나누기: ${offering.account.name} ${won(offering.amount)} → ${parts
+      .map((p) => `${p.memberId ? names.get(p.memberId) : "무명"} ${won(p.amount)}`)
+      .join(", ")} (새 헌금 ${created.length}건)`,
+    userId: user.id,
+  });
+
+  revalidatePath("/finance");
+  revalidatePath("/finance/offerings");
+  revalidatePath("/finance/givers");
+  const to = safeBack(back);
+  redirect(to ? backWith(to, "ok=split") : "/finance/givers?ok=split");
+}
+
+/** 헌금 한 건을 통째로 이 교인 앞으로 넘긴다 (헌금자별 결산 → 다른 입금 가져오기). */
+export async function assignOfferingTo(offeringId: string, memberId: string, back: string | null) {
+  const user = await requireFinance();
+  const offering = await prisma.offering.findFirst({
+    where: { id: offeringId, churchId: user.churchId },
+    include: { account: true, member: { select: { name: true } } },
+  });
+  const member = await prisma.member.findFirst({
+    where: { id: memberId, churchId: user.churchId },
+    select: { id: true, name: true },
+  });
+  if (!offering || !member) redirect("/finance/givers");
+
+  await setGivers(user.churchId, offeringId, [member.id], { confirmed: true });
+  await logAudit({
+    churchId: user.churchId,
+    action: "UPDATE",
+    entity: "Offering",
+    entityId: offeringId,
+    summary: `헌금자 넘기기: ${offering.account.name} ${won(offering.amount)} ${offering.member?.name ?? offering.donorName ?? "무명"} → ${member.name}`,
+    userId: user.id,
+  });
+
+  revalidatePath("/finance/givers");
+  revalidatePath("/finance/offerings");
+  const to = safeBack(back);
+  redirect(to ? backWith(to, "ok=moved") : `/finance/givers/${member.id}?ok=moved`);
 }

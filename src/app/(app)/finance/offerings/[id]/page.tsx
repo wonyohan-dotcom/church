@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { safeBack } from "@/lib/back";
 import { prisma } from "@/lib/prisma";
@@ -113,6 +114,12 @@ export default async function EditOfferingPage({
           >
             여러 명 고르기
           </GiverButton>
+          <Link
+            href={`/finance/offerings/${offering.id}/split${back ? `?back=${encodeURIComponent(back)}` : ""}`}
+            className="btn btn-ghost btn-sm shrink-0"
+          >
+            금액 나누기
+          </Link>
         </div>
       </GiverPickerProvider>
 
