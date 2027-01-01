@@ -260,6 +260,10 @@ export default async function BankInboxPage({
                       </form>
                     )}
 
+                    {!s?.accountId && s?.reason && (
+                      <p className="mt-3 text-sm leading-relaxed text-warn">{s.reason}</p>
+                    )}
+
                     <details className="mt-3 group" open={!s?.accountId}>
                       <summary className="cursor-pointer text-sm font-semibold text-ink-2">
                         {s?.accountId ? "다른 항목으로 기록" : "항목을 골라 기록"}

@@ -382,6 +382,18 @@ export async function suggestFor(alert: BankAlertModel): Promise<Suggestion> {
       : { ...none, reason: "카드 결제 취소·출금 정정 — '환불·취소' 수입 항목을 만들어 두면 자동으로 기록합니다" };
   }
 
+  // 현금 헌금을 대신 넣어 준 적이 있는 입금자면, 이번에는 누구의 헌금인지 알 수 없다.
+  // 지난번 교인 앞으로 저절로 적히지 않게 사람에게 묻는다.
+  if (counterparty && alert.direction === "IN") {
+    const carried = await prisma.bankAlert.findFirst({
+      where: { churchId, counterparty, direction: "IN", id: { not: alert.id }, offering: { method: "CASH" } },
+      select: { id: true },
+    });
+    if (carried) {
+      return { ...none, reason: "현금 헌금을 대신 넣은 적이 있는 입금자입니다. '교인 찾아서 자세히 입력'으로 누구의 헌금인지 골라 주세요" };
+    }
+  }
+
   // 1) 알림함에서 같은 상대를 기록한 적이 있으면 그대로
   if (counterparty) {
     const previous = await prisma.bankAlert.findFirst({
